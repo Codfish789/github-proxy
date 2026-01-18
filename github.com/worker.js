@@ -268,6 +268,7 @@ async function handleResponse(originResponse, clientUrl, requestOrigin, request)
   }
 
   text = rewriteGithubAssetsHostsInText(text);
+  text = normalizeMirrorMainDomainInText(text);
 
   // 5. 因为我们改了 body，Content-Encoding / Content-Length 需要删掉
   newHeaders.delete("Content-Encoding");
@@ -335,6 +336,7 @@ function rewriteLocation(locationValue, clientUrl) {
       }
     }
 
+    locUrl.hostname = normalizeMirrorMainHostname(locUrl.hostname);
     return locUrl.toString();
   } catch (e) {
     // 如果 Location 不是合法 URL，就做一个简单字符串替换兜底
@@ -348,6 +350,7 @@ function rewriteLocation(locationValue, clientUrl) {
     }
 
     result = rewriteGithubAssetsHostsInText(result);
+    result = normalizeMirrorMainDomainInText(result);
 
     return result;
   }
@@ -363,6 +366,33 @@ function rewriteOriginMainDomainInText(text) {
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeMirrorMainDomainInText(text) {
+  if (!MIRROR_MAIN_DOMAIN.endsWith(ORIGIN_MAIN_DOMAIN)) return text;
+  const mirrorPrefix = MIRROR_MAIN_DOMAIN.slice(0, -ORIGIN_MAIN_DOMAIN.length);
+  if (!mirrorPrefix) return text;
+
+  const re = new RegExp(
+    `(^|[^0-9A-Za-z])(?:${escapeRegExp(mirrorPrefix)}){2,}${escapeRegExp(
+      ORIGIN_MAIN_DOMAIN
+    )}`,
+    "g"
+  );
+
+  return text.replace(re, `$1${MIRROR_MAIN_DOMAIN}`);
+}
+
+function normalizeMirrorMainHostname(hostname) {
+  if (!MIRROR_MAIN_DOMAIN.endsWith(ORIGIN_MAIN_DOMAIN)) return hostname;
+  const mirrorPrefix = MIRROR_MAIN_DOMAIN.slice(0, -ORIGIN_MAIN_DOMAIN.length);
+  if (!mirrorPrefix) return hostname;
+
+  const re = new RegExp(
+    `(?:${escapeRegExp(mirrorPrefix)}){2,}${escapeRegExp(ORIGIN_MAIN_DOMAIN)}$`,
+    "i"
+  );
+  return hostname.replace(re, MIRROR_MAIN_DOMAIN);
 }
 
 function rewriteGithubAssetsHostsInText(text) {
