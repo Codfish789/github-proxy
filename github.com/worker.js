@@ -13,6 +13,10 @@ const MIRROR_MAIN_SUFFIX = ".6github.com";         // 镜像子域名后缀
 const ORIGIN_ASSET_DOMAIN = "githubusercontent.com";
 const MIRROR_ASSET_DOMAIN = "6githubusercontent.com";
 
+// GitHub 静态资产域（githubassets.com 及其子域，如 github.githubassets.com）
+const ORIGIN_GH_ASSETS_DOMAIN = "githubassets.com";
+const MIRROR_GH_ASSETS_TAG = "ghassets";
+
 // 分析/统计域名（如 collector.github.com）
 const ORIGIN_COLLECTOR_DOMAIN = `collector.${ORIGIN_MAIN_DOMAIN}`;   // collector.github.com
 const MIRROR_COLLECTOR_DOMAIN = `collector.${MIRROR_MAIN_DOMAIN}`;   // collector.6github.com
@@ -32,10 +36,18 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const hostname = url.hostname;
+    const requestOrigin = request.headers.get("Origin");
 
     // 0. Host 检测：只允许 6github 主域 / 子域 以及 6githubusercontent 主域 / 子域
     if (!isAllowedHost(hostname)) {
       return new Response("Forbidden Host", { status: 403 });
+    }
+
+    if (request.method === "OPTIONS") {
+      const corsHeaders = buildCorsHeaders(requestOrigin, request);
+      if (corsHeaders) {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
     }
 
     // 1. 检查是否需要跳转到 HELP 页面
@@ -53,7 +65,12 @@ export default {
     const originResponse = await fetch(originRequest);
 
     // 5. 处理响应（覆写域名、处理 Location、CSP、文本替换等）
-    const finalResponse = await handleResponse(originResponse, url);
+    const finalResponse = await handleResponse(
+      originResponse,
+      url,
+      requestOrigin,
+      request
+    );
 
     return finalResponse;
   },
@@ -116,8 +133,17 @@ function buildOriginUrl(clientUrl) {
   }
   // 子域镜像 → 源站子域名，例如 api.6github.com → api.github.com
   else if (hostname.endsWith(MIRROR_MAIN_SUFFIX)) {
-    originUrl.hostname =
-      hostname.slice(0, -MIRROR_MAIN_SUFFIX.length) + ORIGIN_MAIN_SUFFIX;
+    const sub = hostname.slice(0, -MIRROR_MAIN_SUFFIX.length);
+    const ghAssetsSuffix = `-${MIRROR_GH_ASSETS_TAG}`;
+
+    if (sub === MIRROR_GH_ASSETS_TAG) {
+      originUrl.hostname = ORIGIN_GH_ASSETS_DOMAIN;
+    } else if (sub.endsWith(ghAssetsSuffix)) {
+      originUrl.hostname =
+        sub.slice(0, -ghAssetsSuffix.length) + "." + ORIGIN_GH_ASSETS_DOMAIN;
+    } else {
+      originUrl.hostname = sub + ORIGIN_MAIN_SUFFIX;
+    }
   }
   // 静态资源镜像域名 → 源资源域名，例如 avatars.6githubusercontent.com
   else if (hostname === MIRROR_ASSET_DOMAIN) {
@@ -156,8 +182,14 @@ function buildOriginRequest(clientRequest, targetUrl) {
     // 如果 Referer 不是合法 URL，忽略即可
   }
 
-  // Accept-Encoding 去掉，避免 gzip 后我们还要改内容
-  newHeaders.delete("Accept-Encoding");
+  const targetHost = targetUrl.hostname.toLowerCase();
+  const isGhAssetsHost =
+    targetHost === ORIGIN_GH_ASSETS_DOMAIN ||
+    targetHost.endsWith("." + ORIGIN_GH_ASSETS_DOMAIN);
+
+  if (!isGhAssetsHost) {
+    newHeaders.delete("Accept-Encoding");
+  }
 
   const init = {
     method: clientRequest.method,
@@ -180,7 +212,7 @@ function buildOriginRequest(clientRequest, targetUrl) {
  * - 文本内容中替换 githubusercontent.com → 6githubusercontent.com
  * - 文本内容中可选替换 github.com → 6github.com（避免 66github 的问题）
  */
-async function handleResponse(originResponse, clientUrl) {
+async function handleResponse(originResponse, clientUrl, requestOrigin, request) {
   const newHeaders = new Headers(originResponse.headers);
 
   // 1. 重写重定向 Location 头
@@ -191,6 +223,15 @@ async function handleResponse(originResponse, clientUrl) {
 
   // 2. Patch CSP：让浏览器允许访问你的镜像域名（script-src / connect-src / img-src）
   patchCspHeaders(newHeaders);
+
+  const corsHeaders = buildCorsHeaders(requestOrigin, request);
+  if (corsHeaders) {
+    for (const [key, value] of corsHeaders.entries()) {
+      newHeaders.set(key, value);
+    }
+  }
+
+  newHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
 
   // 3. 非文本内容（图片、二进制等）直接透传
   const contentType = newHeaders.get("Content-Type") || "";
@@ -207,6 +248,14 @@ async function handleResponse(originResponse, clientUrl) {
     });
   }
 
+  if (isGhAssetsMirrorHost(clientUrl.hostname)) {
+    return new Response(originResponse.body, {
+      status: originResponse.status,
+      statusText: originResponse.statusText,
+      headers: newHeaders,
+    });
+  }
+
   // 4. 文本内容：读出文本，做域名替换
   let text = await originResponse.text();
 
@@ -215,8 +264,10 @@ async function handleResponse(originResponse, clientUrl) {
 
   // 再可选替换 github.com → 6github.com（注意只做一次，避免 66github）
   if (REWRITE_GITHUB_LINKS_IN_BODY) {
-    text = text.replaceAll(ORIGIN_MAIN_DOMAIN, MIRROR_MAIN_DOMAIN);
+    text = rewriteOriginMainDomainInText(text);
   }
+
+  text = rewriteGithubAssetsHostsInText(text);
 
   // 5. 因为我们改了 body，Content-Encoding / Content-Length 需要删掉
   newHeaders.delete("Content-Encoding");
@@ -235,6 +286,22 @@ async function handleResponse(originResponse, clientUrl) {
 function rewriteLocation(locationValue, clientUrl) {
   try {
     const locUrl = new URL(locationValue, clientUrl);
+
+    // 对 githubassets.com 做镜像转换（例如 github.githubassets.com → github.githubassets.6github.com）
+    if (
+      locUrl.hostname === ORIGIN_GH_ASSETS_DOMAIN ||
+      locUrl.hostname.endsWith("." + ORIGIN_GH_ASSETS_DOMAIN)
+    ) {
+      if (locUrl.hostname === ORIGIN_GH_ASSETS_DOMAIN) {
+        locUrl.hostname = `${MIRROR_GH_ASSETS_TAG}${MIRROR_MAIN_SUFFIX}`;
+      } else {
+        const prefix = locUrl.hostname.slice(
+          0,
+          -(".".length + ORIGIN_GH_ASSETS_DOMAIN.length)
+        );
+        locUrl.hostname = `${prefix}-${MIRROR_GH_ASSETS_TAG}${MIRROR_MAIN_SUFFIX}`;
+      }
+    }
 
     // 对 github.com 主站域名的重定向做处理
     if (
@@ -277,11 +344,44 @@ function rewriteLocation(locationValue, clientUrl) {
     );
 
     if (REWRITE_GITHUB_LINKS_IN_BODY) {
-      result = result.replaceAll(ORIGIN_MAIN_DOMAIN, MIRROR_MAIN_DOMAIN);
+      result = rewriteOriginMainDomainInText(result);
     }
+
+    result = rewriteGithubAssetsHostsInText(result);
 
     return result;
   }
+}
+
+function rewriteOriginMainDomainInText(text) {
+  const re = new RegExp(
+    `(^|[^0-9A-Za-z])${escapeRegExp(ORIGIN_MAIN_DOMAIN)}`,
+    "g"
+  );
+  return text.replace(re, `$1${MIRROR_MAIN_DOMAIN}`);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rewriteGithubAssetsHostsInText(text) {
+  const rootMirror = `${MIRROR_GH_ASSETS_TAG}${MIRROR_MAIN_SUFFIX}`;
+  const subRe = new RegExp(
+    `\\b([0-9A-Za-z-]+)\\.${escapeRegExp(ORIGIN_GH_ASSETS_DOMAIN)}\\b`,
+    "g"
+  );
+  text = text.replace(subRe, `$1-${MIRROR_GH_ASSETS_TAG}.${MIRROR_MAIN_DOMAIN}`);
+
+  const rootRe = new RegExp(`\\b${escapeRegExp(ORIGIN_GH_ASSETS_DOMAIN)}\\b`, "g");
+  return text.replace(rootRe, rootMirror);
+}
+
+function isGhAssetsMirrorHost(hostname) {
+  const lower = hostname.toLowerCase();
+  if (!lower.endsWith(MIRROR_MAIN_SUFFIX)) return false;
+  const sub = lower.slice(0, -MIRROR_MAIN_SUFFIX.length);
+  return sub === MIRROR_GH_ASSETS_TAG || sub.endsWith(`-${MIRROR_GH_ASSETS_TAG}`);
 }
 
 /**
@@ -303,11 +403,27 @@ function patchCspValue(csp) {
   const extraScriptSrc = [
     "'self'",
     `https://${MIRROR_MAIN_DOMAIN}`,
+    `https://*.${MIRROR_MAIN_DOMAIN}`,
+  ];
+
+  const extraStyleSrc = [
+    `https://${MIRROR_MAIN_DOMAIN}`,
+    `https://*.${MIRROR_MAIN_DOMAIN}`,
+    `https://${MIRROR_ASSET_DOMAIN}`,
+    `https://*.${MIRROR_ASSET_DOMAIN}`,
+  ];
+
+  const extraFontSrc = [
+    `https://${MIRROR_MAIN_DOMAIN}`,
+    `https://*.${MIRROR_MAIN_DOMAIN}`,
+    `https://${MIRROR_ASSET_DOMAIN}`,
+    `https://*.${MIRROR_ASSET_DOMAIN}`,
   ];
 
   const extraConnectSrc = [
     `https://${MIRROR_MAIN_DOMAIN}`,
     `https://api.${MIRROR_MAIN_DOMAIN}`,
+    `https://*.${MIRROR_MAIN_DOMAIN}`,
     `https://${MIRROR_ASSET_DOMAIN}`,
     `https://*.${MIRROR_ASSET_DOMAIN}`,
     `https://${MIRROR_COLLECTOR_DOMAIN}`,    // collector.6github.com，修复你看到的 connect-src 报错
@@ -315,12 +431,17 @@ function patchCspValue(csp) {
 
   const extraImgSrc = [
     `https://${MIRROR_MAIN_DOMAIN}`,
+    `https://*.${MIRROR_MAIN_DOMAIN}`,
     `https://${MIRROR_ASSET_DOMAIN}`,
     `https://*.${MIRROR_ASSET_DOMAIN}`,
   ];
 
   // script-src 只在存在时追加（防止创建新的 script-src 覆盖原策略）
   csp = appendToExistingDirective(csp, "script-src", extraScriptSrc);
+
+  csp = appendToExistingDirective(csp, "style-src", extraStyleSrc);
+  csp = appendToExistingDirective(csp, "style-src-elem", extraStyleSrc);
+  csp = appendOrAddDirective(csp, "font-src", extraFontSrc);
 
   // connect-src / img-src 如果不存在，就新增一个
   csp = appendOrAddDirective(csp, "connect-src", extraConnectSrc);
@@ -329,6 +450,51 @@ function patchCspValue(csp) {
   return csp;
 }
 
+function mergeVaryHeader(current, addKey) {
+  if (!current || !current.trim()) return addKey;
+  const parts = current
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0);
+  if (!parts.includes(addKey.toLowerCase())) {
+    parts.push(addKey);
+  }
+  return parts.join(", ");
+}
+
+function buildCorsHeaders(originValue, request) {
+  if (!originValue) return null;
+  if (!isAllowedCorsOrigin(originValue)) return null;
+
+  const headers = new Headers();
+  headers.set("Access-Control-Allow-Origin", originValue);
+  headers.set("Access-Control-Allow-Credentials", "true");
+  headers.set("Vary", "Origin");
+
+  const requestMethod = request.headers.get("Access-Control-Request-Method");
+  if (requestMethod) {
+    headers.set("Access-Control-Allow-Methods", requestMethod);
+  }
+
+  const requestHeaders = request.headers.get("Access-Control-Request-Headers");
+  if (requestHeaders) {
+    headers.set("Access-Control-Allow-Headers", requestHeaders);
+  }
+
+  headers.set("Access-Control-Max-Age", "86400");
+
+  return headers;
+}
+
+function isAllowedCorsOrigin(originValue) {
+  try {
+    const url = new URL(originValue);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    return isAllowedHost(url.hostname);
+  } catch (_) {
+    return false;
+  }
+}
 /**
  * 只在 directive 存在时追加（用于 script-src，避免创建新的 script-src）
  */
