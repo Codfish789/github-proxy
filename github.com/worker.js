@@ -50,21 +50,33 @@ export default {
       }
     }
 
-    // 1. 检查是否需要跳转到 HELP 页面
+    // 1. 把路径中粘贴的完整 GitHub / GitHubusercontent URL 规范化为镜像地址。
+    // 例如 /https://github.com/user/repo → https://6github.com/user/repo
+    const embeddedUrlRedirect = buildEmbeddedGithubRedirect(url);
+    if (embeddedUrlRedirect) {
+      return Response.redirect(embeddedUrlRedirect, 302);
+    }
+
+    // 2. 检查是否需要跳转到 HELP 页面
     if (shouldRedirectToHelp(url)) {
       return Response.redirect(HELP_PAGE_URL, 302);
     }
 
-    // 2. 把镜像域名转换成源站域名
+    // 3. 把镜像域名转换成源站域名
     const targetUrl = buildOriginUrl(url);
 
-    // 3. 构造发往源站的请求
+    // 4. 构造发往源站的请求
     const originRequest = buildOriginRequest(request, targetUrl);
 
-    // 4. 向 GitHub 源站发起请求
-    const originResponse = await fetch(originRequest);
+    // 5. 向 GitHub 源站发起请求。源站不可用时返回稳定的 502，避免暴露运行时错误页。
+    let originResponse;
+    try {
+      originResponse = await fetch(originRequest);
+    } catch (_) {
+      return new Response("Upstream request failed", { status: 502 });
+    }
 
-    // 5. 处理响应（覆写域名、处理 Location、CSP、文本替换等）
+    // 6. 处理响应（覆写域名、处理 Location、CSP、文本替换等）
     const finalResponse = await handleResponse(
       originResponse,
       url,
@@ -94,6 +106,52 @@ function isAllowedHost(hostname) {
   if (hostname.endsWith("." + MIRROR_ASSET_DOMAIN)) return true;
 
   return false;
+}
+
+/**
+ * 将主镜像域路径中粘贴的完整 GitHub URL 转成对应的镜像地址。
+ * 支持 github.com / *.github.com 以及 githubusercontent.com / *.githubusercontent.com。
+ * 其他目标一律不处理，避免形成开放重定向。
+ * 查询参数和 URL fragment（测试或内部调用场景）由原 URL 原样保留。
+ */
+function buildEmbeddedGithubRedirect(clientUrl) {
+  if (clientUrl.hostname !== MIRROR_MAIN_DOMAIN) return null;
+
+  const embeddedValue = clientUrl.pathname.slice(1);
+  if (!/^https?:\/\//i.test(embeddedValue)) return null;
+
+  let embeddedUrl;
+  try {
+    embeddedUrl = new URL(embeddedValue);
+  } catch (_) {
+    return null;
+  }
+
+  const sourceHost = embeddedUrl.hostname.toLowerCase();
+  let mirrorHost;
+
+  if (sourceHost === ORIGIN_MAIN_DOMAIN || sourceHost === `www.${ORIGIN_MAIN_DOMAIN}`) {
+    mirrorHost = MIRROR_MAIN_DOMAIN;
+  } else if (sourceHost.endsWith(ORIGIN_MAIN_SUFFIX)) {
+    mirrorHost =
+      sourceHost.slice(0, -ORIGIN_MAIN_SUFFIX.length) + MIRROR_MAIN_SUFFIX;
+  } else if (sourceHost === ORIGIN_ASSET_DOMAIN) {
+    mirrorHost = MIRROR_ASSET_DOMAIN;
+  } else if (sourceHost.endsWith("." + ORIGIN_ASSET_DOMAIN)) {
+    mirrorHost =
+      sourceHost.slice(0, -(".".length + ORIGIN_ASSET_DOMAIN.length)) +
+      "." +
+      MIRROR_ASSET_DOMAIN;
+  } else {
+    return null;
+  }
+
+  const redirectUrl = new URL(clientUrl.toString());
+  redirectUrl.protocol = ORIGIN_SCHEME;
+  redirectUrl.hostname = mirrorHost;
+  redirectUrl.port = "";
+  redirectUrl.pathname = embeddedUrl.pathname || "/";
+  return redirectUrl.toString();
 }
 
 /**
@@ -169,17 +227,16 @@ function buildOriginRequest(clientRequest, targetUrl) {
   // Host 必须改成源站域名
   newHeaders.set("Host", targetUrl.hostname);
 
-  // Referer 尽量改为源站，避免某些安全策略问题
-  try {
-    const referer = newHeaders.get("Referer");
-    if (referer) {
-      const refUrl = new URL(referer);
-      refUrl.hostname = targetUrl.hostname;
-      refUrl.protocol = targetUrl.protocol;
-      newHeaders.set("Referer", refUrl.toString());
+  // Referer / Origin 按各自原有镜像域映射回源站，不能一律改成当前目标 host。
+  for (const headerName of ["Referer", "Origin"]) {
+    const value = newHeaders.get(headerName);
+    const rewritten = rewriteClientUrlHeaderToOrigin(
+      value,
+      headerName === "Origin"
+    );
+    if (rewritten) {
+      newHeaders.set(headerName, rewritten);
     }
-  } catch (e) {
-    // 如果 Referer 不是合法 URL，忽略即可
   }
 
   const targetHost = targetUrl.hostname.toLowerCase();
@@ -205,6 +262,19 @@ function buildOriginRequest(clientRequest, targetUrl) {
   return new Request(targetUrl.toString(), init);
 }
 
+function rewriteClientUrlHeaderToOrigin(value, originOnly = false) {
+  if (!value || value === "null") return null;
+
+  try {
+    const url = new URL(value);
+    if (!isAllowedHost(url.hostname)) return null;
+    const originUrl = buildOriginUrl(url);
+    return originOnly ? originUrl.origin : originUrl.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * 处理源站的响应：
  * - 重写 Location 中的域名（重定向仍然走镜像域名）
@@ -213,6 +283,9 @@ function buildOriginRequest(clientRequest, targetUrl) {
  * - 文本内容中可选替换 github.com → 6github.com（避免 66github 的问题）
  */
 async function handleResponse(originResponse, clientUrl, requestOrigin, request) {
+  // WebSocket 升级响应必须原样返回，重建 Response 会丢失 webSocket 句柄。
+  if (originResponse.status === 101) return originResponse;
+
   const newHeaders = new Headers(originResponse.headers);
 
   // 1. 重写重定向 Location 头
@@ -227,18 +300,27 @@ async function handleResponse(originResponse, clientUrl, requestOrigin, request)
   const corsHeaders = buildCorsHeaders(requestOrigin, request);
   if (corsHeaders) {
     for (const [key, value] of corsHeaders.entries()) {
-      newHeaders.set(key, value);
+      if (key.toLowerCase() === "vary") {
+        newHeaders.set("Vary", mergeVaryHeader(newHeaders.get("Vary"), value));
+      } else {
+        newHeaders.set(key, value);
+      }
     }
   }
 
   newHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
 
   // 3. 非文本内容（图片、二进制等）直接透传
+  if (request.method === "HEAD" || isNullBodyStatus(originResponse.status)) {
+    return new Response(null, {
+      status: originResponse.status,
+      statusText: originResponse.statusText,
+      headers: newHeaders,
+    });
+  }
+
   const contentType = newHeaders.get("Content-Type") || "";
-  const isTextLike =
-    /text\/|application\/javascript|application\/json|application\/xml|application\/xhtml\+xml/.test(
-      contentType
-    );
+  const isTextLike = isTextLikeContentType(contentType);
 
   if (!isTextLike) {
     return new Response(originResponse.body, {
@@ -249,6 +331,15 @@ async function handleResponse(originResponse, clientUrl, requestOrigin, request)
   }
 
   if (isGhAssetsMirrorHost(clientUrl.hostname)) {
+    return new Response(originResponse.body, {
+      status: originResponse.status,
+      statusText: originResponse.statusText,
+      headers: newHeaders,
+    });
+  }
+
+  // 分段响应的字节范围基于源站原文，不能在这里改变正文长度。
+  if (originResponse.status === 206 || newHeaders.has("Content-Range")) {
     return new Response(originResponse.body, {
       status: originResponse.status,
       statusText: originResponse.statusText,
@@ -270,15 +361,47 @@ async function handleResponse(originResponse, clientUrl, requestOrigin, request)
   text = rewriteGithubAssetsHostsInText(text);
   text = normalizeMirrorMainDomainInText(text);
 
-  // 5. 因为我们改了 body，Content-Encoding / Content-Length 需要删掉
-  newHeaders.delete("Content-Encoding");
-  newHeaders.delete("Content-Length");
+  // 5. 正文变化后，长度、摘要及字节范围元数据均已失效。
+  stripInvalidatedBodyHeaders(newHeaders);
 
   return new Response(text, {
     status: originResponse.status,
     statusText: originResponse.statusText,
     headers: newHeaders,
   });
+}
+
+function stripInvalidatedBodyHeaders(headers) {
+  for (const name of [
+    "Content-Encoding",
+    "Content-Length",
+    "Content-MD5",
+    "Content-Digest",
+    "Repr-Digest",
+    "Digest",
+    "Accept-Ranges",
+  ]) {
+    headers.delete(name);
+  }
+}
+
+function isNullBodyStatus(status) {
+  return status === 204 || status === 205 || status === 304;
+}
+
+function isTextLikeContentType(contentType) {
+  const mime = contentType.split(";", 1)[0].trim().toLowerCase();
+  return (
+    mime.startsWith("text/") ||
+    mime === "application/javascript" ||
+    mime === "application/x-javascript" ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/xhtml+xml" ||
+    mime === "image/svg+xml" ||
+    mime.endsWith("+json") ||
+    mime.endsWith("+xml")
+  );
 }
 
 /**
@@ -481,13 +604,17 @@ function patchCspValue(csp) {
 }
 
 function mergeVaryHeader(current, addKey) {
-  if (!current || !current.trim()) return addKey;
-  const parts = current
+  const parts = (current || "")
     .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length > 0);
-  if (!parts.includes(addKey.toLowerCase())) {
-    parts.push(addKey);
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const known = new Set(parts.map((s) => s.toLowerCase()));
+
+  for (const key of addKey.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (!known.has(key.toLowerCase())) {
+      parts.push(key);
+      known.add(key.toLowerCase());
+    }
   }
   return parts.join(", ");
 }
@@ -499,18 +626,21 @@ function buildCorsHeaders(originValue, request) {
   const headers = new Headers();
   headers.set("Access-Control-Allow-Origin", originValue);
   headers.set("Access-Control-Allow-Credentials", "true");
-  headers.set("Vary", "Origin");
+  let vary = "Origin";
 
   const requestMethod = request.headers.get("Access-Control-Request-Method");
   if (requestMethod) {
     headers.set("Access-Control-Allow-Methods", requestMethod);
+    vary = mergeVaryHeader(vary, "Access-Control-Request-Method");
   }
 
   const requestHeaders = request.headers.get("Access-Control-Request-Headers");
   if (requestHeaders) {
     headers.set("Access-Control-Allow-Headers", requestHeaders);
+    vary = mergeVaryHeader(vary, "Access-Control-Request-Headers");
   }
 
+  headers.set("Vary", vary);
   headers.set("Access-Control-Max-Age", "86400");
 
   return headers;
@@ -529,37 +659,43 @@ function isAllowedCorsOrigin(originValue) {
  * 只在 directive 存在时追加（用于 script-src，避免创建新的 script-src）
  */
 function appendToExistingDirective(csp, directiveName, extraSources) {
-  const re = new RegExp(`\\b${directiveName}\\b([^;]+)`);
-  if (!re.test(csp)) return csp;
-
-  return csp.replace(re, (match, value) => {
-    let updated = value; // value 前面自带空格
-    for (const src of extraSources) {
-      if (!updated.includes(src)) {
-        updated += " " + src;
-      }
-    }
-    return directiveName + updated;
-  });
+  return updateCspDirective(csp, directiveName, extraSources, false);
 }
 
 /**
  * directive 存在就追加，不存在就新增（用于 connect-src / img-src）
  */
 function appendOrAddDirective(csp, directiveName, extraSources) {
-  const re = new RegExp(`\\b${directiveName}\\b([^;]+)`);
-  if (!re.test(csp)) {
-    const value = extraSources.join(" ");
-    return csp + `; ${directiveName} ${value}`;
+  return updateCspDirective(csp, directiveName, extraSources, true);
+}
+
+function updateCspDirective(csp, directiveName, extraSources, createIfMissing) {
+  const directives = csp
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const wanted = directiveName.toLowerCase();
+  const index = directives.findIndex((directive) => {
+    const [name] = directive.split(/\s+/, 1);
+    return name.toLowerCase() === wanted;
+  });
+
+  if (index === -1) {
+    if (createIfMissing) {
+      directives.push(`${directiveName} ${extraSources.join(" ")}`);
+    }
+    return directives.join("; ");
   }
 
-  return csp.replace(re, (match, value) => {
-    let updated = value;
-    for (const src of extraSources) {
-      if (!updated.includes(src)) {
-        updated += " " + src;
-      }
+  const tokens = directives[index].split(/\s+/);
+  const sources = tokens.slice(1);
+  const known = new Set(sources);
+  for (const source of extraSources) {
+    if (!known.has(source)) {
+      sources.push(source);
+      known.add(source);
     }
-    return directiveName + updated;
-  });
+  }
+  directives[index] = `${tokens[0]} ${sources.join(" ")}`;
+  return directives.join("; ");
 }

@@ -1,0 +1,11 @@
+{
+  "name": "github-proxy-workers",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -4,6 +4,9 @@
 const ORIGIN_SCHEME = "https:";                       // 源站协议
 const ORIGIN_ASSET_DOMAIN = "githubusercontent.com";  // 源站根域名
 const MIRROR_ASSET_DOMAIN = "6githubusercontent.com"; // 镜像根域名（你自己的域）
+const ORIGIN_MAIN_DOMAIN = "github.com";
+const MIRROR_MAIN_DOMAIN = "6github.com";
+const MIRROR_MAIN_SUFFIX = ".6github.com";
 
 // 当“目标源站 host”为以下时，直接跳 HELP
 // ⚠ 不包含 raw.githubusercontent.com，避免破坏 Raw 加速
@@ -47,8 +50,13 @@ export default {
     // 3. 构造发往源站的请求（不改 Accept-Encoding，保持压缩）
     const originRequest = buildOriginRequest(request, targetUrl);
 
-    // 4. 请求源站
-    const originResponse = await fetch(originRequest);
+    // 4. 请求源站。失败时返回稳定的网关错误，而不是运行时异常页。
+    let originResponse;
+    try {
+      originResponse = await fetch(originRequest);
+    } catch (_) {
+      return new Response("Upstream request failed", { status: 502 });
+    }
 
     // 5. 处理响应（重写 Location / 删除 CSP / 可选 body 替换）
     const finalResponse = await handleResponse(originResponse, clientUrl);
@@ -134,17 +142,16 @@ function buildOriginRequest(clientRequest, targetUrl) {
   // Host 改成源站域名
   newHeaders.set("Host", targetUrl.hostname);
 
-  // Referer 改到源站，减少安全策略问题
-  try {
-    const referer = newHeaders.get("Referer");
-    if (referer) {
-      const refUrl = new URL(referer);
-      refUrl.hostname = targetUrl.hostname;
-      refUrl.protocol = targetUrl.protocol;
-      newHeaders.set("Referer", refUrl.toString());
+  // Referer / Origin 按原镜像域映射，避免把主站来源错误伪装成资源域来源。
+  for (const headerName of ["Referer", "Origin"]) {
+    const value = newHeaders.get(headerName);
+    const rewritten = rewriteClientUrlHeaderToOrigin(
+      value,
+      headerName === "Origin"
+    );
+    if (rewritten) {
+      newHeaders.set(headerName, rewritten);
     }
-  } catch (e) {
-    // Referer 非法时忽略
   }
 
   // ⚠ 对资源域名来说，不用改 Accept-Encoding，直接透传，保持压缩、速度更快
@@ -162,6 +169,29 @@ function buildOriginRequest(clientRequest, targetUrl) {
   return new Request(targetUrl.toString(), init);
 }
 
+function rewriteClientUrlHeaderToOrigin(value, originOnly = false) {
+  if (!value || value === "null") return null;
+
+  try {
+    const url = new URL(value);
+    if (url.hostname === MIRROR_MAIN_DOMAIN) {
+      url.hostname = ORIGIN_MAIN_DOMAIN;
+    } else if (url.hostname.endsWith(MIRROR_MAIN_SUFFIX)) {
+      url.hostname =
+        url.hostname.slice(0, -MIRROR_MAIN_SUFFIX.length) + "." + ORIGIN_MAIN_DOMAIN;
+    } else if (isAllowedHost(url.hostname)) {
+      const originUrl = buildOriginUrl(url);
+      return originOnly ? originUrl.origin : originUrl.toString();
+    } else {
+      return null;
+    }
+    url.protocol = ORIGIN_SCHEME;
+    return originOnly ? url.origin : url.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * 处理源站响应：
  * - 重写 Location 中的 githubusercontent 域名为镜像域名
@@ -169,6 +199,9 @@ function buildOriginRequest(clientRequest, targetUrl) {
  * - 默认不改 body（极致加速）；如需改，可打开 REWRITE_ASSET_LINKS_IN_BODY
  */
 async function handleResponse(originResponse, clientUrl) {
+  // WebSocket 升级响应必须原样返回，避免丢失运行时附带的 webSocket 句柄。
+  if (originResponse.status === 101) return originResponse;
+
   const newHeaders = new Headers(originResponse.headers);
 
   // 1. 重写重定向 Location
@@ -189,12 +222,18 @@ async function handleResponse(originResponse, clientUrl) {
     });
   }
 
+  // 可选正文改写开启后，仍须保证分段响应的字节范围不被破坏。
+  if (originResponse.status === 206 || newHeaders.has("Content-Range")) {
+    return new Response(originResponse.body, {
+      status: originResponse.status,
+      statusText: originResponse.statusText,
+      headers: newHeaders,
+    });
+  }
+
   // 4. 可选：对“文本内容”做 githubusercontent.com → 6githubusercontent.com 替换
   const contentType = newHeaders.get("Content-Type") || "";
-  const isTextLike =
-    /text\/|application\/javascript|application\/json|application\/xml|application\/xhtml\+xml/.test(
-      contentType
-    );
+  const isTextLike = isTextLikeContentType(contentType);
 
   if (!isTextLike) {
     // 二进制/图片直接透传
@@ -208,14 +247,42 @@ async function handleResponse(originResponse, clientUrl) {
   let text = await originResponse.text();
   text = text.split(ORIGIN_ASSET_DOMAIN).join(MIRROR_ASSET_DOMAIN);
 
-  newHeaders.delete("Content-Encoding");
-  newHeaders.delete("Content-Length");
+  stripInvalidatedBodyHeaders(newHeaders);
 
   return new Response(text, {
     status: originResponse.status,
     statusText: originResponse.statusText,
     headers: newHeaders,
   });
+}
+
+function stripInvalidatedBodyHeaders(headers) {
+  for (const name of [
+    "Content-Encoding",
+    "Content-Length",
+    "Content-MD5",
+    "Content-Digest",
+    "Repr-Digest",
+    "Digest",
+    "Accept-Ranges",
+  ]) {
+    headers.delete(name);
+  }
+}
+
+function isTextLikeContentType(contentType) {
+  const mime = contentType.split(";", 1)[0].trim().toLowerCase();
+  return (
+    mime.startsWith("text/") ||
+    mime === "application/javascript" ||
+    mime === "application/x-javascript" ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/xhtml+xml" ||
+    mime === "image/svg+xml" ||
+    mime.endsWith("+json") ||
+    mime.endsWith("+xml")
+  );
 }
 
 /**
