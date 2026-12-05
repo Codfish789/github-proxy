@@ -28,6 +28,6 @@
   "devDependencies": {
     "html-rewriter-wasm": "0.4.1",
     "miniflare": "4.20260730.0",
-    "playwright": "1.64.0"
+    "playwright": "1.65.2"
   }
 }
