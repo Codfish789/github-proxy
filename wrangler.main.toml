@@ -1,0 +1,28 @@
+# Cloudflare Worker IaC — 主站代理 (github.com / *.github.com / githubassets.com)
+# 部署命令示例: npx wrangler deploy --config wrangler.main.toml
+# 修改 src/ 后请先执行 npm run build && npm run check。
+
+name = "github-proxy-main"
+main = "github.com/worker.js"
+compatibility_date = "2026-07-01"
+workers_dev = false
+
+# 生产路由示例（替换为你的实际域名，并确保 help.<domain> 指向独立 Pages/静态站点）:
+# routes = [
+#   { pattern = "6github.com/*", zone_name = "6github.com" },
+#   { pattern = "*.6github.com/*", zone_name = "6github.com" },
+# ]
+
+# 可选运行时环境变量覆盖（无需重新构建即可热切换特性开关或采样率；缺省时使用编译期默认值）:
+# [vars]
+# ENFORCE_HTTPS = "true"
+# SERVE_LOCAL_ROBOTS_TXT = "true"
+# CACHE_PUBLIC_ASSETS = "true"
+# DISABLE_UPSTREAM_TELEMETRY = "true"
+# ENABLE_GUEST_NAVIGATION = "true"
+# ENABLE_SAME_ORIGIN_IMAGES = "true"
+# FIX_INCOMPLETE_CSS_SOURCEMAPS = "true"
+# UPSTREAM_METRICS_SAMPLE_RATE = "0.01"
+# UPSTREAM_HEADER_TIMEOUT_MS = "15000"
+# UPSTREAM_RETRY_WINDOW_MS = "2000"
+# UPSTREAM_RETRY_DELAY_MS = "150"

@@ -1,0 +1,12 @@
+{
+  "compatibilityDate": "2026-07-01",
+  "version": "2026-10-15.1",
+  "workers": {
+    "github.com/worker.js": "59a3f303062753824749389f4294dc03c98c750475e05df4a83c9c9827cfae78",
+    "githubusercontent.com/worker.js": "82bc7eb663b710488f547cde41bcfd97510f5aa971f9ddb1f8bf730de1f2b752"
+  },
+  "workerVersions": {
+    "github.com/worker.js": "2026-10-15.1.ba702095b9a1",
+    "githubusercontent.com/worker.js": "2026-10-15.1.d36c98de2734"
+  }
+}

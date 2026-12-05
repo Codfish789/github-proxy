@@ -289,7 +289,7 @@ test("资源 Worker 流式透传并正确映射来源", async () => {
     upstreamRequest.headers.get("Referer"),
     "https://github.com/octocat/repo"
   );
-  assert.equal(response.headers.has("Content-Security-Policy"), false);
+  assert.equal(response.headers.get("Content-Security-Policy"), "default-src 'none'");
   assert.equal(await response.text(), "asset-content");
 });
 

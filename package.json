@@ -3,9 +3,31 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "build": "node scripts/build.mjs",
+    "check:build": "node scripts/build.mjs --check",
+    "lint": "node scripts/check-code.mjs",
+    "site:preview": "node scripts/preview-site.mjs",
+    "test": "node --import ./scripts/node-html-rewriter.mjs --test",
+    "test:runtime": "node scripts/runtime-check.mjs",
+    "test:browser": "node scripts/browser-check.mjs",
+    "check": "npm run check:build && npm run lint && npm test && npm run test:runtime",
+    "bench": "node scripts/benchmark.mjs",
+    "profile:runtime": "node scripts/profile-runtime.mjs",
+    "logs:summary": "node scripts/analyze-logs.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
+  },
+  "overrides": {
+    "miniflare": {
+      "undici": "7.30.5",
+      "ws": "8.23.1",
+      "sharp": "0.35.5"
+    }
+  },
+  "devDependencies": {
+    "html-rewriter-wasm": "0.4.1",
+    "miniflare": "4.20260730.0",
+    "playwright": "1.64.0"
   }
 }
