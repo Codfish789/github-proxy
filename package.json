@@ -1,6 +1,7 @@
 {
   "name": "github-proxy-workers",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",

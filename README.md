@@ -1,5 +1,7 @@
 # 6GitHub — Cloudflare Workers GitHub 反向代理
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc)
+
 基于两个 Cloudflare Workers 构建的 GitHub 公开内容反向代理服务，用于加速浏览公开仓库、加载页面资源与下载文件。
 
 ---
@@ -184,3 +186,9 @@ yourassets.com/*
 - 访问 `http://<主域>/...` 返回 `301` 跳转至 `https://`；
 - 访问 `https://<主域>/robots.txt` 返回 `200`；
 - 公开仓库首页、代码目录、Raw 文件与图片均正常加载；若此前缓存过旧 `.css.map`，在 Cloudflare 控制台清理缓存后刷新即可。
+
+---
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)（`LicenseRef-MITNC-1.0`），完整条款见 [LICENSE](LICENSE)。
